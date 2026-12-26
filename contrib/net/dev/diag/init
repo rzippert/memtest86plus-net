@@ -1,0 +1,12 @@
+#!/bin/busybox sh
+B=/bin/busybox; $B mount -t proc p /proc; $B mount -t sysfs s /sys; $B mount -t devtmpfs d /dev
+( $B sleep 100; echo b > /proc/sysrq-trigger ) &          # whatever happens, reboot
+for m in libahci ahci nls_iso8859-1; do $B insmod /$m.ko; done
+echo 4 > /proc/sys/vm/nr_hugepages
+for i in 1 2 3 4 5 6 7 8 9 10; do D=$($B findfs UUID=$($B cat /esp-uuid)) && break; $B sleep 1; done
+$B mkdir /e; $B mount -t vfat -o sync "$D" /e && L=/e/EFI/memtest/diag.txt || L=/dev/console
+{ $B date; $B uname -r; $B cat /proc/cmdline; $B grep MemTotal /proc/meminfo
+  for v in 0; do /nettest$v; echo "exit $?"; $B sync; $B sleep 1; done; $B dmesg | $B tail -25; } > $L 2>&1
+# Go on to Memtest86+ only if the driver, exactly as built into it, can transmit.
+$B grep -q "RESULT variant 0: init=1 up=1 link=1 tx_done=16/16" $L && $B cp /once1.env /e/EFI/memtest/once.env
+$B sync; $B umount /e; $B sleep 1; $B reboot -f
