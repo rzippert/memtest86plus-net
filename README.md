@@ -1,3 +1,135 @@
+# Memtest86+ with network reporting (proof of concept)
+
+This is a fork of [Memtest86+](https://github.com/memtest86plus/memtest86plus) that can be
+**watched and controlled over the network**, so that you can test the memory of a computer that
+has no monitor or keyboard attached.
+
+While it tests, it broadcasts one line of text per event (progress, errors, result) in UDP
+datagrams. Another computer on the same network shows them, and can ask for the status, skip a
+test or reboot the machine. No IP address, DHCP or server is needed.
+
+```
+[525400123456] ts=0.3 ev=info mem_mb=8191
+[525400123456] ts=99.6 ev=tick pass=0 pass_pct=3 test=4 test_pct=58 errors=0
+[525400123456] ts=104.2 ev=error type=data test=4 cpu=3 addr=0x12345678 expect=0x0 actual=0x2000
+```
+
+## What this is, and what it is not
+
+* It is a **proof of concept**, to show that the idea works. It is not a universal solution, it is
+  not maintained as a product, and it is not affiliated with the Memtest86+ project.
+* It only supports a **few Intel network controllers**, on x86. With any other one, the memory test
+  works as usual, but nothing is sent.
+* It was **developed with the assistance of AI**. Read the code before you rely on it.
+* Please don't report problems with this fork to the Memtest86+ project.
+
+| Network controller | PCI ID | Validated |
+|---|---|---|
+| Intel 82579LM | 8086:1502 | on a real workstation: log, errors, `status` command, automatic reboot |
+| Intel 82540EM | 8086:100e | in virtual machines (QEMU/KVM): everything |
+| Intel 82574L | 8086:10d3 | in virtual machines (QEMU/KVM): everything |
+| Intel 82545EM, 82579V | 8086:100f, 8086:1503 | no, but they are closely related to the above |
+
+To see what you have, run `lspci -nn | grep -i ethernet` on the computer to be tested.
+
+## How to use it
+
+You need the computer to be tested, connected by cable, and a second computer with Linux on the
+**same network segment** (the broadcasts don't cross routers or VLANs).
+
+### 1. Download
+
+Get the files from the [Releases](../../releases) page, on both computers, and check them:
+
+```
+sha256sum -c --ignore-missing SHA256SUMS
+```
+
+### 2. Start watching, on the second computer
+
+Find the name of its network interface with `ip -br addr`, then (replace `eth0`):
+
+```
+sudo python3 mtnet.py watch --raw --iface eth0 --log memtest.log
+```
+
+`--raw` and `sudo` are there because most firewalls drop these datagrams. Leave it running.
+
+### 3. Start the test, on the computer to be tested
+
+Secure Boot must be disabled, as these files are not signed. Choose one way.
+
+**From a USB stick.** This erases the stick. Replace `/dev/sdX`, after checking it with `lsblk`:
+
+```
+sudo dd if=memtest86plus-net-x86_64.iso of=/dev/sdX bs=4M conv=fsync status=progress
+```
+
+Boot from it. After 10 seconds it starts testing and reporting, without any key press. Choose the
+second menu entry instead to type a password, which allows remote commands.
+
+**Without a USB stick, monitor or keyboard,** if the computer runs Debian or Ubuntu, and boots by
+UEFI. Choose a password (letters and digits), and run on it:
+
+```
+chmod +x once.sh
+sudo ./once.sh install mt86plus-x86_64 "nopause net=PASSWORD maxpasses=1"
+sudo ./once.sh arm
+sudo reboot
+```
+
+The next boot runs one complete pass of Memtest86+, and then the computer reboots into its normal
+system by itself. **The computer is unavailable meanwhile**, which can take an hour or more. For a first
+try of about a minute, add `testlist=0,2` to the options. Afterwards, `sudo ./once.sh remove` cleans up.
+
+### 4. Control it, on the second computer
+
+The first lines shown in step 2 contain the MAC address of the computer, such as `525400123456`.
+
+```
+sudo python3 mtnet.py status --raw --iface eth0 --token PASSWORD
+sudo python3 mtnet.py skip   --raw --iface eth0 --token PASSWORD --mac 525400123456
+sudo python3 mtnet.py reboot --raw --iface eth0 --token PASSWORD --mac 525400123456
+```
+
+### 5. Read the result
+
+| Line | Meaning |
+|---|---|
+| `ev=tick ... errors=0` | still running (every 10 seconds) |
+| `ev=error ...` | the memory is faulty. Only the first error of each test is shown, `errors=` counts all |
+| `ev=done ... status=pass` | at least one complete pass, without errors |
+| `ev=done ... status=fail` | errors were found |
+| `ev=done ... status=incomplete` | stopped before the end of the first pass |
+| `WARNING: silent for 60 s` | it hung, was turned off, or the network failed |
+
+### If nothing shows up
+
+* Is the network controller in the table above? Is the cable plugged into that one?
+* Are both computers in the same network segment, and is `--iface` the right one?
+* With `maxpasses=1` the computer comes back by itself even if its network never worked. If it hangs,
+  turn it off and on again: `once.sh` never starts Memtest86+ twice.
+
+## Security
+
+* The log is **readable by everybody on the network segment**. It includes the processor and
+  mainboard names, and serial numbers.
+* The password is sent in clear text. It prevents accidents, not attacks: use one that you use nowhere
+  else, and don't use this on a network you don't trust. Without a password, commands are refused.
+* `once.sh` doesn't write to the UEFI variables or to existing boot files. It adds
+  `/boot/grub/custom.cfg` and `EFI/memtest` on the EFI system partition.
+
+## How it works
+
+`system/net.c` is a small polled driver that also builds and checks the IPv4/UDP datagrams, and
+`app/reports.c` sends the existing serial log through it. The controller writes to memory while that memory is being
+tested, so its 28 KB of buffers are taken out of the test. The boot option is described under
+[Boot Options](#boot-options). The tools for building and testing are in [contrib/net/dev](contrib/net/dev).
+
+The license is the GPLv2, as for Memtest86+. **The original README follows.**
+
+---
+
 # Memtest86+
 
 Memtest86+ is a free, open-source, stand-alone memory tester for x86, x86-64,
@@ -260,9 +392,22 @@ recognised:
     * outputs one `MTLOG ts=<seconds> ev=<event> key=value ...` line per event
       (start banner, system info, pass/test lifecycle, timed progress, errors)
     * mutually exclusive with `console=`; if both are given, `log` wins
+  * net=*token*,*port*
+    * broadcast the same lines as `log`, plus `seq=` and `mac=` fields, as UDP
+      datagrams from the first supported network controller that has link
+      (Intel 82540EM, 82545EM, 82574L, 82579LM/V; x86 only)
+    * no network configuration is needed, but only machines on the same network
+      segment can see them
+    * if *token* (32 characters at most) is given, the commands `status`, `skip`
+      (the current test) and `reboot` are accepted from the network, as a datagram
+      containing `MTCMD <token> <mac or *> <unique id> <command>`. The token is not
+      encrypted. Without it, commands are refused
+    * *port* is the UDP port for both directions (default 6686)
+    * 28 KB of memory are reserved for the network controller, and not tested
+    * can be combined with `log` or `console`
   * maxpasses=*n*
     * stop after *n* completed passes: emit a final `ev=done` line, then reboot
-    * only used in `log` mode; 0 = unlimited (default)
+    * only used in `log` or `net` mode; 0 = unlimited (default)
   * testlist=*x,y,z*
     * where *x,y,z* is a list of the numerical values of the tests to run.
     * if specified, the initial test configuration is modified such that only the
