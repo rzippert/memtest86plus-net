@@ -31,6 +31,7 @@
 #include "tests.h"
 
 #include "display.h"
+#include "reports.h"
 
 //------------------------------------------------------------------------------
 // Constants
@@ -576,6 +577,8 @@ void restore_big_status(void)
 
 static void handle_input(void)
 {
+    net_log_poll();
+
     char input_key = get_key();
 
     if (input_key == '\0') {

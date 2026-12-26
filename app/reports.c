@@ -6,6 +6,7 @@
 #include "heap.h"
 #include "hwctrl.h"
 #include "memctrl.h"
+#include "net.h"
 #include "pmem.h"
 #include "rtc.h"
 #include "serial.h"
@@ -360,6 +361,10 @@ static uint64_t next_log_time  = 0;
 static bool     log_running    = false;
 static bool     log_error_seen = false;
 
+static unsigned int net_seq      = 0;       // lets the receiver detect lost lines
+static int          net_repeats  = 1;
+static bool         net_only     = false;
+
 // Start a log line with the "MTLOG ts=<sec>.<decisec> ev=<event>" prefix.
 static char *slog_begin(const char *event)
 {
@@ -373,9 +378,33 @@ static char *slog_begin(const char *event)
     return buf_printf(slog_buf, "MTLOG ts=%u.%u ev=%s", ds / 10, ds % 10, event);
 }
 
+static void net_send_line(char *pos)
+{
+    char payload[NET_MAX_PAYLOAD];
+
+    size_t length = pos - slog_buf;
+    memcpy(payload, slog_buf, length);
+
+    char *saved_end = buf_end;
+    buf_end = payload + sizeof(payload) - 2;
+    char *end = buf_printf(payload + length, " seq=%u mac=%s\n", (uintptr_t)net_seq++, net_mac_string());
+    buf_end = saved_end;
+
+    for (int i = 0; i < net_repeats; i++) {
+        if (i > 0) usleep(100 * MILLISEC);
+        net_send(payload, end - payload);
+    }
+}
+
 static void slog_end(char *pos)
 {
     if (pos > buf_end) pos = buf_end;
+    if (enable_net) {
+        net_send_line(pos);
+    }
+    if (!enable_tty_log || net_only) {
+        return;
+    }
     *pos++ = '\r';
     *pos++ = '\n';
     *pos   = '\0';
@@ -401,6 +430,93 @@ static int slog_pct(uint64_t ticks, uint64_t total)
     if (ticks >= total) return 100;
     // The pre-clamp keeps the 100 * ticks product within 64 bits.
     return (int)((100 * ticks) / total);
+}
+
+static void log_start(void)
+{
+    if (clks_per_msec > 0 && log_start_time == 0) {
+        log_start_time = get_tsc();
+    }
+
+    slog("start", " version=" MT_VERSION "." GIT_HASH " arch=" SLOG_ARCH);
+}
+
+// Report the outcome and reboot. Does not return.
+static void log_done_and_reboot(const char *reason, int passes)
+{
+    const char *status = error_count > 0 ? "fail" : passes > 0 ? "pass" : "incomplete";
+
+    net_repeats = 3;    // nobody can ask for this line again
+    slog("done", " passes=%i errors=%u status=%s reason=%s", passes, (uintptr_t)error_count, status, reason);
+    net_flush();
+    usleep(100 * MILLISEC);  // Let the UART drain the last line.
+    reboot();
+}
+
+static void log_system_info(void);
+
+// Handle one "MTCMD <token> <mac or *> <id> <command>" datagram. The sender repeats it until it sees
+// the acknowledgement, so a repeated id is acknowledged again but not executed again.
+static void handle_remote_command(char *line)
+{
+    static char last_id[NET_TOKEN_SIZE] = "";
+
+    enum { MAGIC, TOKEN, TARGET, ID, COMMAND, NUM_FIELDS };
+    const char *field[NUM_FIELDS];
+    int num_fields = 0;
+
+    bool in_field = false;
+    for (char *p = line; *p != '\0'; p++) {
+        if (*p <= ' ' || *p > '~' || *p == '"') {
+            *p = '\0';
+            in_field = false;
+            if (p[1] == '\0') break;
+        } else if (!in_field) {
+            if (num_fields == NUM_FIELDS) return;
+            field[num_fields++] = p;
+            in_field = true;
+        }
+    }
+    if (num_fields != NUM_FIELDS || strncmp(field[MAGIC], "MTCMD", 6) != 0) {
+        return;
+    }
+    // Remote commands need a token. Stay silent if it is wrong.
+    if (net_token[0] == '\0' || strncmp(field[TOKEN], net_token, NET_TOKEN_SIZE) != 0) {
+        return;
+    }
+    if (strncmp(field[TARGET], "*", 2) != 0 && strncmp(field[TARGET], net_mac_string(), 13) != 0) {
+        return;
+    }
+    size_t id_size = strlen(field[ID]) + 1;
+    if (id_size > sizeof(last_id)) {
+        return;
+    }
+
+    const char *command = field[COMMAND];
+    bool is_status = strncmp(command, "status", 7) == 0;
+    bool is_skip   = strncmp(command, "skip",   5) == 0;
+    bool is_reboot = strncmp(command, "reboot", 7) == 0;
+    if (!is_status && !is_skip && !is_reboot) {
+        slog("ack", " id=%s result=unknown", field[ID]);
+        return;
+    }
+
+    bool repeated = memcmp(field[ID], last_id, id_size) == 0;
+    memcpy(last_id, field[ID], id_size);
+
+    slog("ack", " id=%s cmd=%s result=ok", field[ID], command);
+    if (repeated) {
+        return;
+    }
+    if (is_status) {
+        log_system_info();
+        next_log_time = 0;
+        serial_log_tick();
+    } else if (is_skip) {
+        bail = true;
+    } else {
+        log_done_and_reboot("remote", pass_num);
+    }
 }
 
 //------------------------------------------------------------------------------
@@ -510,19 +626,45 @@ cleanup:
 
 void serial_log_start(void)
 {
-    if (!enable_tty_log) return;
-
-    if (clks_per_msec > 0) {
-        log_start_time = get_tsc();
+    if (enable_tty_log) {
+        log_start();
     }
+}
 
-    slog("start", " version=" MT_VERSION "." GIT_HASH " arch=" SLOG_ARCH);
+void net_log_start(void)
+{
+    if (!enable_net) return;
+
+    // The log stays active without a network, as "maxpasses" still has to work.
+    if (net_init(net_port)) {
+        // The serial log has already seen the banner.
+        net_only = true;
+        log_start();
+        net_only = false;
+    }
+    slog("net", " status=%s port=%u commands=%s", net_is_up() ? (net_has_link() ? "up" : "nolink") : "failed",
+         (uintptr_t)net_port, net_token[0] != '\0' ? "on" : "off");
+}
+
+void net_log_poll(void)
+{
+    char line[128];
+
+    if (log_running && net_receive(line, sizeof(line)) > 0) {
+        handle_remote_command(line);
+    }
 }
 
 void serial_log_run_start(void)
 {
-    if (!enable_tty_log) return;
+    if (!enable_tty_log && !enable_net) return;
 
+    log_system_info();
+    log_running = true;
+}
+
+static void log_system_info(void)
+{
     rtc_time_t now;
     if (rtc_get_time(&now)) {
         slog("info", " rtc=\"%04i-%02i-%02i %02i:%02i:%02i\"", now.year, now.month, now.day, now.hour, now.min, now.sec);
@@ -580,8 +722,6 @@ void serial_log_run_start(void)
         }
         slog_end(pos);
     }
-
-    log_running = true;
 }
 
 void serial_log_event(slog_event_t event)
@@ -597,9 +737,7 @@ void serial_log_event(slog_event_t event)
              pass_num, (uintptr_t)error_count, error_count == 0 ? "pass" : "fail");
         // Hooked before main() increments pass_num, so completed passes = pass_num + 1.
         if (log_max_passes > 0 && pass_num + 1 >= log_max_passes) {
-            slog("done", " passes=%i status=%s", pass_num + 1, error_count == 0 ? "pass" : "fail");
-            usleep(100 * MILLISEC);  // Let the UART drain the last line.
-            reboot();
+            log_done_and_reboot("maxpasses", pass_num + 1);
         }
         break;
       case SLOG_TEST_START: {

@@ -21,6 +21,7 @@
 #include "hwctrl.h"
 #include "keyboard.h"
 #include "memsize.h"
+#include "net.h"
 #include "pmem.h"
 #include "serial.h"
 #include "screen.h"
@@ -116,7 +117,10 @@ power_save_t    power_save         = POWER_SAVE_HIGH;
 
 bool            enable_tty         = false;
 bool            enable_tty_log     = false;             // Machine-parseable serial log instead of interactive console
-int             log_max_passes     = 0;                 // Reboot after N passes in log mode (0 = unlimited)
+int             log_max_passes     = 0;                 // Reboot after N passes in log or net mode (0 = unlimited)
+bool            enable_net         = false;             // Broadcast the log over the network
+uint16_t        net_port           = NET_DEFAULT_PORT;
+char            net_token[NET_TOKEN_SIZE] = "";         // Remote commands are refused if empty
 uintptr_t       tty_address        = 0x3F8;             // Legacy IO or MMIO Address accepted
 int             tty_baud_rate      = 115200;
 int             tty_update_period  = 2;                 // Update TTY every 2 seconds (default)
@@ -224,6 +228,30 @@ static void parse_serial_params(const char *params)
 
 }
 
+static int parse_decimal(const char *str, const char **endptr);
+
+// Parse "net=<token>,<port>". Both are optional.
+static void parse_net_params(const char *params)
+{
+    enable_net = true;
+
+    size_t length = 0;
+    while (params[length] != '\0' && params[length] != ',') {
+        length++;
+    }
+    // Leave remote commands disabled, rather than use a token that isn't the one given.
+    if (length < NET_TOKEN_SIZE) {
+        memcpy(net_token, params, length);
+        net_token[length] = '\0';
+    }
+    if (params[length] == ',') {
+        int port = parse_decimal(params + length + 1, NULL);
+        if (port > 0 && port < 65536) {
+            net_port = port;
+        }
+    }
+}
+
 static int parse_decimal(const char *str, const char **endptr)
 {
     int value = 0;
@@ -307,6 +335,8 @@ static void parse_option(const char *option, const char *params)
     } else if (strncmp(option, "log", 4) == 0) {
         parse_serial_params(params);
         enable_tty_log = enable_tty;
+    } else if (strncmp(option, "net", 4) == 0) {
+        parse_net_params(params);
     } else if (strncmp(option, "maxpasses", 10) == 0) {
         log_max_passes = parse_decimal(params, &params);
     } else if (strncmp(option, "newline", 7) == 0) {

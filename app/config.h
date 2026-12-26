@@ -16,6 +16,8 @@
 #include "smp.h"
 #include "cpuid.h"
 
+#define NET_TOKEN_SIZE  33      // including the terminating NUL
+
 typedef enum {
     PAR,
     SEQ,
@@ -65,6 +67,9 @@ extern bool         enable_spd_crc;
 extern bool         enable_tty;
 extern bool         enable_tty_log;
 extern int          log_max_passes;
+extern bool         enable_net;
+extern uint16_t     net_port;
+extern char         net_token[NET_TOKEN_SIZE];
 extern bool         enable_bench;
 extern bool         enable_mch_read;
 extern bool         enable_ecc_polling;

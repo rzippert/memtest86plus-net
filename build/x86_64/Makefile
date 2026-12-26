@@ -36,6 +36,7 @@ SYS_OBJS = system/acpi.o \
            system/heap.o \
            system/hwquirks.o \
            system/keyboard.o \
+           system/net.o \
            system/ohci.o \
            system/pci.o \
            system/pmem.o \

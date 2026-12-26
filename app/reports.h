@@ -5,7 +5,8 @@
  * \file
  *
  * Provides the ability to save test results to a FAT32-formatted USB drive
- * and to emit a machine-parseable test log over the serial port.
+ * and to emit a machine-parseable test log over the serial port and/or as UDP
+ * broadcasts, with a few remote commands in the other direction.
  *
  *//*
  * Copyright (C) 2026 Sam Demeulemeester.
@@ -22,9 +23,21 @@ void save_results_to_usb(void);
 
 /**
  * Emits the serial log start banner. All serial log functions are no-ops
- * unless the "log" boot option was given.
+ * unless the "log" or "net" boot option was given.
  */
 void serial_log_start(void);
+
+/**
+ * Starts the network interface if the "net" boot option was given, and emits the
+ * start banner there. Must be called while the memory map can still be altered.
+ */
+void net_log_start(void);
+
+/**
+ * Executes the next remote command, if one has been received. Must only be called
+ * where the keyboard may be polled.
+ */
+void net_log_poll(void);
 
 /**
  * Emits the system information block (DMI, IMC, SPD) and enables the

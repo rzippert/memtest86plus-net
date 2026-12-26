@@ -444,6 +444,8 @@ static void global_init(void)
 
     keyboard_init();
 
+    net_log_start();
+
     // Later allocations must not alter the memory map.
     heap_reserve_runtime();
 
